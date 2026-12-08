@@ -17,9 +17,10 @@
 html,body{margin:0;min-height:100%;background:var(--bg);color:#fff;font-family:system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}
 body{overscroll-behavior-y:contain}
 .app{min-height:100dvh;display:flex;flex-direction:column}
-header{padding:14px 16px 10px;display:flex;align-items:center;gap:10px}
+header{padding:14px 16px 10px;display:flex;align-items:center;gap:10px;flex-wrap:wrap}
 h1{font-size:19px;margin:0;flex:1}
 .installBtn{padding:8px 11px;min-height:36px;font-size:13px;display:none}
+.refreshBtn{padding:8px 11px;min-height:44px;font-size:13px}
 
 .toolbar,.selectionBar,.bottom{
   display:flex;gap:8px;flex-wrap:wrap;padding:10px 12px;
@@ -71,6 +72,7 @@ canvas{display:block;max-width:100%;max-height:72dvh;width:auto;height:auto;back
 <div class="app">
   <header>
     <h1>Foto Kader</h1>
+    <button type="button" id="refreshBtn" class="refreshBtn" title="Nieuwste appversie ophalen">↻ Vernieuwen</button>
     <button id="installBtn" class="installBtn">Installeren</button>
   </header>
 
@@ -135,6 +137,14 @@ canvas{display:block;max-width:100%;max-height:72dvh;width:auto;height:auto;back
   const status = document.getElementById('status');
   const colorBtns = [...document.querySelectorAll('.colorBtn')];
   const installBtn = document.getElementById('installBtn');
+  const refreshBtn = document.getElementById('refreshBtn');
+
+  // Keep the normal app address after a successful forced refresh.
+  const currentUrl = new URL(location.href);
+  if(currentUrl.searchParams.has('_refresh')){
+    currentUrl.searchParams.delete('_refresh');
+    history.replaceState(null,'',currentUrl.href);
+  }
 
   let img = null;
   let rects = [];
@@ -150,6 +160,7 @@ canvas{display:block;max-width:100%;max-height:72dvh;width:auto;height:auto;back
   let isLoading = false;
   let isSaving = false;
   let photoExported = false;
+  let isRefreshing = false;
 
   function showStatus(t,persistent=false){
     status.textContent=t;
@@ -158,7 +169,7 @@ canvas{display:block;max-width:100%;max-height:72dvh;width:auto;height:auto;back
     if(!persistent) showStatus.timer=setTimeout(()=>status.style.display='none',1800);
   }
 
-  function editorLocked(){ return isLoading || isSaving || photoExported; }
+  function editorLocked(){ return isLoading || isSaving || isRefreshing || photoExported; }
 
   function lineWidth(){ return Math.max(11, Math.round(canvas.width/110)); }
   function hitMargin(){ return Math.max(20, Math.round(canvas.width/90)); }
@@ -181,8 +192,11 @@ canvas{display:block;max-width:100%;max-height:72dvh;width:auto;height:auto;back
     recolorSelectedBtn.disabled=!hasSelected || locked;
     colorBtns.forEach(b=>b.disabled=!hasImage || locked);
     recolorSelectedBtn.classList.toggle('recolorActive',recolorMode && hasSelected);
-    cameraBtn.disabled=isLoading || isSaving;
-    retakeBtn.disabled=!hasImage || isLoading || isSaving;
+    cameraBtn.disabled=isLoading || isSaving || isRefreshing;
+    retakeBtn.disabled=!hasImage || isLoading || isSaving || isRefreshing;
+    refreshBtn.disabled=isLoading || isSaving || isRefreshing || !!drawState || !!moveState || !!resizeState;
+    refreshBtn.textContent=isRefreshing ? 'Bezig…' : '↻ Vernieuwen';
+    refreshBtn.setAttribute('aria-busy',String(isRefreshing));
     saveBtn.disabled=!hasImage || locked || !!drawState || !!moveState || !!resizeState;
     saveBtn.textContent=isSaving ? 'Bezig met opslaan…' : photoExported ? '✓ Download gestart' : '💾 Opslaan';
     saveBtn.setAttribute('aria-busy',String(isSaving));
@@ -289,7 +303,7 @@ canvas{display:block;max-width:100%;max-height:72dvh;width:auto;height:auto;back
   }
 
   function loadCapturedFile(file){
-    if(!file || isLoading || isSaving) return;
+    if(!file || isLoading || isSaving || isRefreshing) return;
 
     if(!file.type || !file.type.startsWith('image/')){
       showStatus('Dit bestand is geen foto.');
@@ -353,7 +367,7 @@ canvas{display:block;max-width:100%;max-height:72dvh;width:auto;height:auto;back
   }
 
   function openNativeCamera(){
-    if(isLoading || isSaving) return;
+    if(isLoading || isSaving || isRefreshing) return;
     // capture="environment" vraagt de gewone achtercamera van de smartphone.
     // Zoom, autofocus, flits, HDR, lenskeuze enz. worden door de telefoon/browser geregeld.
     nativeCapture.click();
@@ -584,6 +598,41 @@ canvas{display:block;max-width:100%;max-height:72dvh;width:auto;height:auto;back
       },'image/jpeg',0.96);
     }catch(error){
       saveFailed();
+    }
+  });
+
+  refreshBtn.addEventListener('click',async()=>{
+    if(isLoading || isSaving || isRefreshing || drawState || moveState || resizeState) return;
+    if(!navigator.onLine){
+      showStatus('Geen internet. Maak verbinding om de app te vernieuwen.',true);
+      return;
+    }
+    if(img && !photoExported && !confirm('Deze foto is nog niet opgeslagen. Bij vernieuwen verdwijnt ze uit het scherm. Toch vernieuwen?')) return;
+
+    isRefreshing=true;
+    updateButtons();
+    showStatus('Nieuwste versie ophalen…',true);
+    const controller=new AbortController();
+    const timeout=setTimeout(()=>controller.abort(),15000);
+    try{
+      if('serviceWorker' in navigator){
+        // The fresh page can load while the offline cache updates separately.
+        navigator.serviceWorker.getRegistration().then(registration=>registration?.update()).catch(()=>{});
+      }
+      // The unique URL also bypasses the cache of older installed versions.
+      const refreshUrl=new URL(location.href);
+      refreshUrl.searchParams.set('_refresh',String(Date.now()));
+      const response=await fetch(refreshUrl.href,{cache:'no-store',signal:controller.signal});
+      if(!response.ok || !response.headers.get('content-type')?.includes('text/html') || !(await response.text()).trim()){
+        throw new Error('App kon niet worden opgehaald');
+      }
+      location.replace(refreshUrl.href);
+    }catch(error){
+      isRefreshing=false;
+      updateButtons();
+      showStatus('Vernieuwen is niet gelukt. Controleer je internet en probeer opnieuw.',true);
+    }finally{
+      clearTimeout(timeout);
     }
   });
 
