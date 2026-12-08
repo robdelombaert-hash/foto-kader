@@ -87,7 +87,7 @@ canvas{display:block;max-width:100%;max-height:72dvh;width:auto;height:auto;back
     <button type="button" id="clearBtn" disabled>Alles verwijderen</button>
   </div>
 
-  <div id="status" class="status"></div>
+  <div id="status" class="status" role="status" aria-live="polite"></div>
 
   <div class="photoArea">
     <div id="emptyState" class="empty">Nog geen foto genomen.</div>
@@ -147,19 +147,24 @@ canvas{display:block;max-width:100%;max-height:72dvh;width:auto;height:auto;back
   let recolorMode = false;
   let deferredInstallPrompt = null;
   let currentObjectUrl = null;
+  let isLoading = false;
+  let isSaving = false;
+  let photoExported = false;
 
-  function showStatus(t){
+  function showStatus(t,persistent=false){
     status.textContent=t;
     status.style.display='block';
     clearTimeout(showStatus.timer);
-    showStatus.timer=setTimeout(()=>status.style.display='none',1800);
+    if(!persistent) showStatus.timer=setTimeout(()=>status.style.display='none',1800);
   }
+
+  function editorLocked(){ return isLoading || isSaving || photoExported; }
 
   function lineWidth(){ return Math.max(11, Math.round(canvas.width/110)); }
   function hitMargin(){ return Math.max(20, Math.round(canvas.width/90)); }
 
   function setDrawArmed(v){
-    drawArmed=!!v && !!activeColor;
+    drawArmed=!!v && !!activeColor && !editorLocked();
     colorBtns.forEach(b=>b.classList.toggle('armed',drawArmed && b.dataset.color===activeColor));
     canvas.style.touchAction=drawArmed ? 'none' : 'pan-y pinch-zoom';
   }
@@ -168,14 +173,19 @@ canvas{display:block;max-width:100%;max-height:72dvh;width:auto;height:auto;back
     const hasImage=!!img;
     const hasRects=rects.length>0;
     const hasSelected=selected>=0;
+    const locked=editorLocked();
 
-    undoBtn.disabled=!hasRects;
-    clearBtn.disabled=!hasRects;
-    deleteSelectedBtn.disabled=!hasSelected;
-    recolorSelectedBtn.disabled=!hasSelected;
+    undoBtn.disabled=!hasRects || locked;
+    clearBtn.disabled=!hasRects || locked;
+    deleteSelectedBtn.disabled=!hasSelected || locked;
+    recolorSelectedBtn.disabled=!hasSelected || locked;
+    colorBtns.forEach(b=>b.disabled=!hasImage || locked);
     recolorSelectedBtn.classList.toggle('recolorActive',recolorMode && hasSelected);
-    retakeBtn.disabled=!hasImage;
-    saveBtn.disabled=!hasImage;
+    cameraBtn.disabled=isLoading || isSaving;
+    retakeBtn.disabled=!hasImage || isLoading || isSaving;
+    saveBtn.disabled=!hasImage || locked || !!drawState || !!moveState || !!resizeState;
+    saveBtn.textContent=isSaving ? 'Bezig met opslaan…' : photoExported ? '✓ Download gestart' : '💾 Opslaan';
+    saveBtn.setAttribute('aria-busy',String(isSaving));
 
     if(!hasSelected && recolorMode){
       recolorMode=false;
@@ -243,7 +253,7 @@ canvas{display:block;max-width:100%;max-height:72dvh;width:auto;height:auto;back
   }
 
   function updateOverlay(){
-    if(selected<0 || !rects[selected] || !img){
+    if(selected<0 || !rects[selected] || !img || editorLocked()){
       overlay.style.display='none';
       return;
     }
@@ -279,7 +289,7 @@ canvas{display:block;max-width:100%;max-height:72dvh;width:auto;height:auto;back
   }
 
   function loadCapturedFile(file){
-    if(!file) return;
+    if(!file || isLoading || isSaving) return;
 
     if(!file.type || !file.type.startsWith('image/')){
       showStatus('Dit bestand is geen foto.');
@@ -287,12 +297,26 @@ canvas{display:block;max-width:100%;max-height:72dvh;width:auto;height:auto;back
       return;
     }
 
+    isLoading=true;
+    updateButtons();
     releaseCurrentObjectUrl();
-    currentObjectUrl=URL.createObjectURL(file);
+    try{
+      currentObjectUrl=URL.createObjectURL(file);
+    }catch(error){
+      isLoading=false;
+      updateButtons();
+      showStatus('Foto kon niet geopend worden.');
+      nativeCapture.value='';
+      return;
+    }
 
     const image=new Image();
     image.onload=()=>{
+      isLoading=false;
       img=image;
+      photoExported=false;
+      clearTimeout(showStatus.timer);
+      status.style.display='none';
 
       // Bewaar praktisch de volledige resolutie van moderne 12MP-foto's.
       // Alleen extreem grote beelden worden beperkt om crashes op oudere gsm's te vermijden.
@@ -319,6 +343,8 @@ canvas{display:block;max-width:100%;max-height:72dvh;width:auto;height:auto;back
       nativeCapture.value='';
     };
     image.onerror=()=>{
+      isLoading=false;
+      updateButtons();
       showStatus('Foto kon niet geopend worden.');
       releaseCurrentObjectUrl();
       nativeCapture.value='';
@@ -327,6 +353,7 @@ canvas{display:block;max-width:100%;max-height:72dvh;width:auto;height:auto;back
   }
 
   function openNativeCamera(){
+    if(isLoading || isSaving) return;
     // capture="environment" vraagt de gewone achtercamera van de smartphone.
     // Zoom, autofocus, flits, HDR, lenskeuze enz. worden door de telefoon/browser geregeld.
     nativeCapture.click();
@@ -343,6 +370,7 @@ canvas{display:block;max-width:100%;max-height:72dvh;width:auto;height:auto;back
   colorBtns.forEach(btn=>{
     btn.addEventListener('click',e=>{
       e.preventDefault();
+      if(!img || editorLocked()) return;
       activeColor=btn.dataset.color;
 
       colorBtns.forEach(b=>{b.classList.remove('chosen');b.classList.remove('armed')});
@@ -363,11 +391,12 @@ canvas{display:block;max-width:100%;max-height:72dvh;width:auto;height:auto;back
   });
 
   canvas.addEventListener('pointerdown',e=>{
-    if(!img || !drawArmed) return;
+    if(!img || !drawArmed || editorLocked()) return;
     e.preventDefault();
     const p=canvasPoint(e.clientX,e.clientY);
     drawState={pointerId:e.pointerId,start:p,preview:{x:p.x,y:p.y,w:0,h:0,color:activeColor}};
     canvas.setPointerCapture(e.pointerId);
+    updateButtons();
   });
 
   canvas.addEventListener('pointermove',e=>{
@@ -395,12 +424,12 @@ canvas{display:block;max-width:100%;max-height:72dvh;width:auto;height:auto;back
   canvas.addEventListener('pointerup',finishDraw);
   canvas.addEventListener('pointercancel',e=>{
     if(drawState && e.pointerId===drawState.pointerId){
-      drawState=null;setDrawArmed(false);redraw();
+      drawState=null;setDrawArmed(false);redraw();updateButtons();
     }
   });
 
   canvas.addEventListener('click',e=>{
-    if(!img || drawArmed || drawState) return;
+    if(!img || drawArmed || drawState || editorLocked()) return;
     const p=canvasPoint(e.clientX,e.clientY);
     selected=topHit(p);
     if(selected<0) recolorMode=false;
@@ -409,12 +438,13 @@ canvas{display:block;max-width:100%;max-height:72dvh;width:auto;height:auto;back
   });
 
   overlay.addEventListener('pointerdown',e=>{
-    if(selected<0 || e.target.classList.contains('handle')) return;
+    if(selected<0 || editorLocked() || e.target.classList.contains('handle')) return;
     e.preventDefault();e.stopPropagation();
     const p=canvasPoint(e.clientX,e.clientY);
     const r=rects[selected];
     moveState={pointerId:e.pointerId,index:selected,offsetX:p.x-r.x,offsetY:p.y-r.y};
     overlay.setPointerCapture(e.pointerId);
+    updateButtons();
   });
 
   overlay.addEventListener('pointermove',e=>{
@@ -431,6 +461,11 @@ canvas{display:block;max-width:100%;max-height:72dvh;width:auto;height:auto;back
       moveState=null;redraw();updateButtons();
     }
   });
+  overlay.addEventListener('pointercancel',e=>{
+    if(moveState && e.pointerId===moveState.pointerId){
+      moveState=null;redraw();updateButtons();
+    }
+  });
 
   function opposite(r,h){
     if(h==='nw') return {x:r.x+r.w,y:r.y+r.h};
@@ -441,11 +476,12 @@ canvas{display:block;max-width:100%;max-height:72dvh;width:auto;height:auto;back
 
   handles.forEach(handle=>{
     handle.addEventListener('pointerdown',e=>{
-      if(selected<0) return;
+      if(selected<0 || editorLocked()) return;
       e.preventDefault();e.stopPropagation();
       const h=handle.dataset.handle;
       resizeState={pointerId:e.pointerId,index:selected,anchor:opposite(rects[selected],h),color:rects[selected].color};
       handle.setPointerCapture(e.pointerId);
+      updateButtons();
     });
 
     handle.addEventListener('pointermove',e=>{
@@ -462,57 +498,93 @@ canvas{display:block;max-width:100%;max-height:72dvh;width:auto;height:auto;back
         resizeState=null;redraw();updateButtons();
       }
     });
+    handle.addEventListener('pointercancel',e=>{
+      if(resizeState && e.pointerId===resizeState.pointerId){
+        resizeState=null;redraw();updateButtons();
+      }
+    });
   });
 
   undoBtn.addEventListener('click',()=>{
-    if(!rects.length) return;
+    if(!rects.length || editorLocked()) return;
     rects.pop();
     if(selected>=rects.length) selected=-1;
     setDrawArmed(false);redraw();updateButtons();
   });
 
   clearBtn.addEventListener('click',()=>{
+    if(editorLocked()) return;
     rects=[];selected=-1;recolorMode=false;
     setDrawArmed(false);redraw();updateButtons();
   });
 
   deleteSelectedBtn.addEventListener('click',()=>{
-    if(selected<0) return;
+    if(selected<0 || editorLocked()) return;
     rects.splice(selected,1);
     selected=-1;recolorMode=false;
     redraw();updateButtons();
   });
 
   recolorSelectedBtn.addEventListener('click',()=>{
-    if(selected<0) return;
+    if(selected<0 || editorLocked()) return;
     recolorMode=!recolorMode;
     setDrawArmed(false);
     updateButtons();
   });
 
   saveBtn.addEventListener('click',()=>{
-    if(!img) return;
+    // Lock synchronously, before the asynchronous JPEG conversion starts.
+    if(!img || editorLocked() || drawState || moveState || resizeState) return;
+    isSaving=true;
+    selected=-1;
+    resetColorSelection();
+    updateButtons();
     redraw();
 
-    canvas.toBlob(blob=>{
-      if(!blob){showStatus('Opslaan mislukt');return}
+    function saveFailed(){
+      isSaving=false;
+      updateButtons();
+      showStatus('Opslaan mislukt. Probeer opnieuw.',true);
+    }
 
-      const d=new Date();
-      const stamp=
-        d.getFullYear()+
-        String(d.getMonth()+1).padStart(2,'0')+
-        String(d.getDate()).padStart(2,'0')+'_'
-        +String(d.getHours()).padStart(2,'0')
-        +String(d.getMinutes()).padStart(2,'0')
-        +String(d.getSeconds()).padStart(2,'0');
+    try{
+      canvas.toBlob(blob=>{
+        if(!blob){saveFailed();return}
 
-      const filename=`foto_kaders_${stamp}.jpg`;
-      const url=URL.createObjectURL(blob);
-      const a=document.createElement('a');
-      a.href=url;a.download=filename;
-      document.body.appendChild(a);a.click();a.remove();
-      setTimeout(()=>URL.revokeObjectURL(url),5000);
-    },'image/jpeg',0.96);
+        const d=new Date();
+        const stamp=
+          d.getFullYear()+
+          String(d.getMonth()+1).padStart(2,'0')+
+          String(d.getDate()).padStart(2,'0')+'_'
+          +String(d.getHours()).padStart(2,'0')
+          +String(d.getMinutes()).padStart(2,'0')
+          +String(d.getSeconds()).padStart(2,'0');
+
+        const filename=`foto_kaders_${stamp}.jpg`;
+        let url=null;
+        let a=null;
+        try{
+          url=URL.createObjectURL(blob);
+          a=document.createElement('a');
+          a.href=url;a.download=filename;
+          document.body.appendChild(a);
+          a.click();
+          // A browser download has no completion callback. Keep this photo
+          // locked once dispatched, so repeated taps cannot create copies.
+          photoExported=true;
+          isSaving=false;
+          updateButtons();
+          showStatus('Download gestart. Tik op Nieuwe foto om verder te gaan.',true);
+        }catch(error){
+          saveFailed();
+        }finally{
+          if(a) a.remove();
+          if(url) setTimeout(()=>URL.revokeObjectURL(url),5000);
+        }
+      },'image/jpeg',0.96);
+    }catch(error){
+      saveFailed();
+    }
   });
 
   // PWA install prompt
@@ -549,3 +621,4 @@ canvas{display:block;max-width:100%;max-height:72dvh;width:auto;height:auto;back
 </script>
 </body>
 </html>
+
